@@ -113,7 +113,7 @@ Recommended submission values:
 - Bug tracker URL: `https://github.com/moodiycloud/moodle-tool_moodiyregistration/issues`
 - Documentation URL: `https://github.com/moodiycloud/moodle-tool_moodiyregistration#readme`
 - License: GNU GPL v3 or later
-- Supported Moodle versions: Moodle 4.5, 5.0, and 5.1
+- Supported Moodle versions: see [Supported Moodle versions](#supported-moodle-versions) and confirm the range in the submitted release.
 
 ## External service and privacy
 
