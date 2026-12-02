@@ -21,6 +21,7 @@
  * @copyright   2025-2026 MoodiyCloud <support@moodiycloud.com>
  * @license    https://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
+
 namespace tool_moodiyregistration\task;
 
 /**

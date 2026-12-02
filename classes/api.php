@@ -23,6 +23,7 @@
  */
 
 namespace tool_moodiyregistration;
+
 use moodle_exception;
 use curl;
 use stdClass;

@@ -24,6 +24,7 @@
  */
 
 namespace tool_moodiyregistration\task;
+
 /**
  * Scheduled task to monitor for version changes
  */
