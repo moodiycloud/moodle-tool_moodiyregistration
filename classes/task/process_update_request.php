@@ -24,6 +24,7 @@
  */
 
 namespace tool_moodiyregistration\task;
+
 /**
  * Adhoc task to process update requests from Moodiy.
  */

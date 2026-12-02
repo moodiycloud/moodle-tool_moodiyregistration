@@ -23,6 +23,7 @@
  */
 
 namespace tool_moodiyregistration;
+
 use moodle_exception;
 use moodle_url;
 use context_system;
@@ -370,7 +371,8 @@ class registration {
             $siteinfo['mobileservicesenabled'] = 1;
             $siteinfo['registereduserdevices'] = $DB->count_records('user_devices');
             $airnotifierextpath = $CFG->dirroot . '/message/output/airnotifier/externallib.php';
-            if (file_exists($airnotifierextpath)) { // Maybe some one uninstalled the plugin.
+            if (file_exists($airnotifierextpath)) {
+                // The Airnotifier plugin may have been uninstalled.
                 require_once($airnotifierextpath);
                 $siteinfo['mobilenotificationsenabled'] = \message_airnotifier_external::is_system_configured();
                 $siteinfo['registeredactiveuserdevices'] = $DB->count_records('message_airnotifier_devices', ['enable' => 1]);

@@ -24,6 +24,7 @@
  */
 
 namespace tool_moodiyregistration\task;
+
 /**
  * Adhoc task to register internal site postinstallation of plugin.
  */
