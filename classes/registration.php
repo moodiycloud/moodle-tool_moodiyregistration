@@ -57,11 +57,14 @@ class registration {
     /** @var string Config key storing the last successful automatic update payload hash. */
     const LAST_SUCCESSFUL_UPDATE_HASH = 'lastsuccessfulupdatehash';
 
-    /** @var int Seconds before an update Moodiy held (409) is sent again; Core's Retry-After. */
+    /** @var int Seconds before an update Moodiy held (409; Core's Retry-After) or didn't accept is sent again. */
     const HOLD_RETRY_SECONDS = 600;
 
     /** @var bool Whether the last update_registration() call was held by Moodiy. */
     protected static $lastupdateheld = false;
+
+    /** @var bool Whether the last update_registration() call failed, other than by a hold or a deleted registration. */
+    protected static $lastupdatefailed = false;
 
     /** @var int Maximum allowed age/skew in seconds for signed callback timestamps. */
     const CALLBACK_FRESHNESS_WINDOW = 900;
@@ -863,6 +866,7 @@ class registration {
         global $DB;
 
         self::$lastupdateheld = false;
+        self::$lastupdatefailed = false;
         if (!$registration = self::get_registration()) {
             return;
         }
@@ -914,6 +918,11 @@ class registration {
                 debugging('Moodiy held the registration update; it will be sent again.');
                 return;
             }
+            // Moodiy was unreachable or didn't accept the update. The caller has already recorded the
+            // version change or used up the request, so without a new task nothing would send it again.
+            // The registration and its signing key stay: only an explicit deletion erases them.
+            self::$lastupdatefailed = true;
+            self::queue_update_request_task((string)$registration->site_uuid, self::HOLD_RETRY_SECONDS);
             debugging('Moodiy registration update failed.');
             return;
         }
@@ -926,6 +935,17 @@ class registration {
      */
     public static function last_update_was_held(): bool {
         return self::$lastupdateheld;
+    }
+
+    /**
+     * Whether the last update_registration() call failed and should be sent again.
+     *
+     * False for a hold (see last_update_was_held()) and for a registration Moodiy deleted.
+     *
+     * @return bool
+     */
+    public static function last_update_failed(): bool {
+        return self::$lastupdatefailed;
     }
 
     /**
