@@ -26,7 +26,8 @@ Tests mock the API layer via `$CFG->tool_moodiyregistration_test_api_wrapper`. S
 - **`internal_site_registration`** — Ad-hoc task for auto-registering MoodiyCloud-hosted sites (triggered during install if UUID is configured).
 - **`process_update_request`** — Ad-hoc task processing external update requests, and sending an automatic update again:
   - held by Moodiy (409): again after `HOLD_RETRY_SECONDS`, until Moodiy accepts it;
-  - any other failure (no connection, maintenance, an error): `update_registration()` queues it after `HOLD_RETRY_SECONDS`, then Moodle's own delay for failed tasks applies (1, 2, 4… minutes). The twelfth run, after about 34 hours, gives up until the next request or version change.
+  - any other failure (no connection, maintenance, an error): Moodle's own delay for failed tasks applies (1, 2, 4… minutes). The twelfth run, after about 34 hours, gives up until the next request or version change. When the daily version check's own update fails, `update_registration()` queues this task for 10 to 20 minutes later;
+  - a new request from Moodiy brings a waiting task forward.
   - Neither erases the registration or its signing key; only Core's `site_registration_deleted` does.
 
 ### Events (`classes/event/`)

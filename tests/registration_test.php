@@ -821,34 +821,43 @@ final class registration_test extends \advanced_testcase {
     }
 
     /**
-     * Provider of failures after which the update is sent again.
+     * Provider of answers after which the update is sent again.
      *
      * @return array
      */
-    public static function failures_that_are_sent_again_provider(): array {
+    public static function answers_that_are_sent_again_provider(): array {
         return [
-            'maintenance' => [503, ''],
-            'server error' => [500, ''],
-            'refused signature' => [403, 'invalid_signature'],
-            'not found without the deleted code' => [404, ''],
+            'maintenance page' => [503, '<!DOCTYPE html><title>Be right back</title>'],
+            'empty answer' => [502, ''],
+            'page with status 200' => [200, '<!DOCTYPE html><title>Welcome</title>'],
+            'server error' => [500, '{"message":"Server Error"}'],
+            'refused signature' => [403, '{"success":false,"error_code":"invalid_signature"}'],
+            'not found without the deleted code' => [404, '{"success":false,"message":"Site registration does not exist"}'],
             'no connection' => [0, ''],
         ];
     }
 
     /**
-     * A failed update erases nothing and is queued to be sent again.
+     * An update that Moodiy didn't accept erases nothing and is queued to be sent again.
      * @covers ::update_registration
      * @covers ::last_update_failed
-     * @dataProvider failures_that_are_sent_again_provider
+     * @covers \tool_moodiyregistration\api::update_registration
+     * @dataProvider answers_that_are_sent_again_provider
      * @param int $status HTTP status, 0 for no connection.
-     * @param string $corecode Core's `error_code`.
+     * @param string $body What Moodiy or a server in front of it answered.
      */
-    public function test_update_registration_failure_queues_a_delayed_retry(int $status, string $corecode): void {
-        $this->registered_site_with_failing_updates(
-            $status === 0 ? new \moodle_exception('errorconnect', 'tool_moodiyregistration')
-                : $this->core_refusal('errorregistrationupdate', $status, $corecode),
-            1
-        );
+    public function test_update_registration_failure_queues_a_delayed_retry(int $status, string $body): void {
+        global $CFG;
+
+        $this->registered_site_with_mobile();
+        set_config(api::SIGNING_KEY_CONFIG, str_repeat('s', 64), 'tool_moodiyregistration');
+        $curl = $this->getMockBuilder(\curl::class)->disableOriginalConstructor()
+            ->onlyMethods(['setHeader', 'put', 'get_info', 'get_errno'])->getMock();
+        $curl->expects($this->once())->method('put')->willReturn($body);
+        $curl->method('get_info')->willReturn(['http_code' => $status]);
+        $curl->method('get_errno')->willReturn($status === 0 ? CURLE_COULDNT_CONNECT : 0);
+        $CFG->tool_moodiyregistration_test_curl = $curl;
+        $CFG->moodiy_api_url = 'https://core.example';
         $before = time();
 
         registration::update_registration();
@@ -861,6 +870,45 @@ final class registration_test extends \advanced_testcase {
         $this->assertCount(1, $tasks);
         $this->assertSame('test-uuid-123456789', reset($tasks)->get_custom_data()->site_uuid);
         $this->assertGreaterThanOrEqual($before + registration::HOLD_RETRY_SECONDS, reset($tasks)->get_next_run_time());
+        $this->assertLessThanOrEqual(time() + 2 * registration::HOLD_RETRY_SECONDS, reset($tasks)->get_next_run_time());
+    }
+
+    /**
+     * A new request from Moodiy doesn't wait for a repeat that may be hours away.
+     * @covers ::queue_update_request_task
+     */
+    public function test_new_update_request_brings_a_waiting_repeat_forward(): void {
+        $class = \tool_moodiyregistration\task\process_update_request::class;
+        registration::queue_update_request_task('test-uuid-123456789', 17 * HOURSECS);
+        registration::queue_update_request_task('other-uuid', 17 * HOURSECS);
+
+        $this->assertFalse(registration::queue_update_request_task('test-uuid-123456789', registration::HOLD_RETRY_SECONDS));
+        $this->assertNull(\core\task\manager::get_next_adhoc_task(time(), true, $class));
+
+        $this->assertFalse(registration::queue_update_request_task('test-uuid-123456789'));
+        $this->assertCount(2, \core\task\manager::get_adhoc_tasks($class));
+        $task = \core\task\manager::get_next_adhoc_task(time(), true, $class);
+        $this->assertSame('test-uuid-123456789', $task->get_custom_data()->site_uuid);
+        \core\task\manager::adhoc_task_complete($task);
+        $this->assertNull(\core\task\manager::get_next_adhoc_task(time(), true, $class));
+    }
+
+    /**
+     * A task that has used up its attempts doesn't block new requests.
+     * @covers ::queue_update_request_task
+     */
+    public function test_used_up_update_request_does_not_block_a_new_one(): void {
+        global $DB;
+
+        $class = \tool_moodiyregistration\task\process_update_request::class;
+        registration::queue_update_request_task('test-uuid-123456789');
+        $DB->set_field('task_adhoc', 'attemptsavailable', 0, ['classname' => '\\' . $class]);
+
+        $this->assertTrue(registration::queue_update_request_task('test-uuid-123456789'));
+
+        $tasks = \core\task\manager::get_adhoc_tasks($class);
+        $this->assertCount(1, $tasks);
+        $this->assertGreaterThan(0, reset($tasks)->get_attempts_available());
     }
 
     /**
