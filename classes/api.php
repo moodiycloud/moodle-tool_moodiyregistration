@@ -728,16 +728,17 @@ class api {
      *
      * @param string $errorcode Plugin language string identifying the failed call.
      * @param int $httpstatus HTTP status Core answered with.
-     * @param array $response Decoded response body.
+     * @param mixed $response Decoded response body; not an array when the answer was a page (maintenance, a proxy) or empty.
      * @param string $fallback Message when Core sent none.
      * @return remote_registration_exception
      */
     private static function refusal(
         string $errorcode,
         int $httpstatus,
-        array $response,
+        mixed $response,
         string $fallback
     ): remote_registration_exception {
+        $response = is_array($response) ? $response : [];
         $messages = self::flatten_error_messages($response);
         $message = $messages[0] ?? (is_string($response['message'] ?? null) ? $response['message'] : $fallback);
         $corecode = is_string($response['error_code'] ?? null) ? $response['error_code'] : '';

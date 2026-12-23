@@ -771,6 +771,227 @@ final class registration_test extends \advanced_testcase {
     }
 
     /**
+     * A site with a signing key whose updates all fail with the given exception.
+     *
+     * @param \moodle_exception $failure What the API call throws.
+     * @param int $calls How many calls are expected.
+     */
+    private function registered_site_with_failing_updates(\moodle_exception $failure, int $calls): void {
+        global $CFG;
+
+        $this->registered_site_with_mobile();
+        set_config(api::SIGNING_KEY_CONFIG, str_repeat('s', 64), 'tool_moodiyregistration');
+        $apiwrapper = $this->createMock(\tool_moodiyregistration\api_wrapper::class);
+        $apiwrapper->expects($this->exactly($calls))->method('update_registration')->will($this->throwException($failure));
+        $CFG->tool_moodiyregistration_test_api_wrapper = $apiwrapper;
+    }
+
+    /**
+     * Assert that a failed update erased nothing.
+     */
+    private function assert_registration_kept(): void {
+        global $DB;
+
+        $this->assertSame(1, $DB->count_records('tool_moodiyregistration', ['site_uuid' => 'test-uuid-123456789']));
+        $this->assertEquals(1, get_config('tool_moodiymobile', 'enabled'));
+        $this->assertSame(str_repeat('s', 64), get_config('tool_moodiyregistration', api::SIGNING_KEY_CONFIG));
+        $this->assertSame('existing-hash', get_config('tool_moodiyregistration', registration::LAST_SUCCESSFUL_UPDATE_HASH));
+    }
+
+    /**
+     * Run the queued update request task once, as cron does, at the time it is due.
+     *
+     * @param \frozen_clock $clock The clock, moved to the time the task is due.
+     * @return bool Whether the task completed.
+     */
+    private function run_queued_update_request(\frozen_clock $clock): bool {
+        $tasks = \core\task\manager::get_adhoc_tasks(\tool_moodiyregistration\task\process_update_request::class);
+        $this->assertCount(1, $tasks);
+        $clock->set_to(max($clock->time(), reset($tasks)->get_next_run_time()) + 1);
+        $task = \core\task\manager::get_next_adhoc_task($clock->time());
+        $this->assertInstanceOf(\tool_moodiyregistration\task\process_update_request::class, $task);
+        try {
+            $task->execute();
+        } catch (\RuntimeException $e) {
+            \core\task\manager::adhoc_task_failed($task);
+            return false;
+        }
+        \core\task\manager::adhoc_task_complete($task);
+        return true;
+    }
+
+    /**
+     * Provider of answers after which the update is sent again.
+     *
+     * @return array
+     */
+    public static function answers_that_are_sent_again_provider(): array {
+        return [
+            'maintenance page' => [503, '<!DOCTYPE html><title>Be right back</title>'],
+            'empty answer' => [502, ''],
+            'page with status 200' => [200, '<!DOCTYPE html><title>Welcome</title>'],
+            'server error' => [500, '{"message":"Server Error"}'],
+            'refused signature' => [403, '{"success":false,"error_code":"invalid_signature"}'],
+            'not found without the deleted code' => [404, '{"success":false,"message":"Site registration does not exist"}'],
+            'no connection' => [0, ''],
+        ];
+    }
+
+    /**
+     * An update that Moodiy didn't accept erases nothing and is queued to be sent again.
+     * @covers ::update_registration
+     * @covers ::last_update_failed
+     * @covers \tool_moodiyregistration\api::update_registration
+     * @dataProvider answers_that_are_sent_again_provider
+     * @param int $status HTTP status, 0 for no connection.
+     * @param string $body What Moodiy or a server in front of it answered.
+     */
+    public function test_update_registration_failure_queues_a_delayed_retry(int $status, string $body): void {
+        global $CFG;
+
+        $this->registered_site_with_mobile();
+        set_config(api::SIGNING_KEY_CONFIG, str_repeat('s', 64), 'tool_moodiyregistration');
+        $curl = $this->getMockBuilder(\curl::class)->disableOriginalConstructor()
+            ->onlyMethods(['setHeader', 'put', 'get_info', 'get_errno'])->getMock();
+        $curl->expects($this->once())->method('put')->willReturn($body);
+        $curl->method('get_info')->willReturn(['http_code' => $status]);
+        $curl->method('get_errno')->willReturn($status === 0 ? CURLE_COULDNT_CONNECT : 0);
+        $CFG->tool_moodiyregistration_test_curl = $curl;
+        $CFG->moodiy_api_url = 'https://core.example';
+        $before = time();
+
+        registration::update_registration();
+
+        $this->assertDebuggingCalled('Moodiy registration update failed.');
+        $this->assertTrue(registration::last_update_failed());
+        $this->assertFalse(registration::last_update_was_held());
+        $this->assert_registration_kept();
+        $tasks = \core\task\manager::get_adhoc_tasks(\tool_moodiyregistration\task\process_update_request::class);
+        $this->assertCount(1, $tasks);
+        $this->assertSame('test-uuid-123456789', reset($tasks)->get_custom_data()->site_uuid);
+        $this->assertGreaterThanOrEqual($before + registration::HOLD_RETRY_SECONDS, reset($tasks)->get_next_run_time());
+        $this->assertLessThanOrEqual(time() + 2 * registration::HOLD_RETRY_SECONDS, reset($tasks)->get_next_run_time());
+    }
+
+    /**
+     * A new request from Moodiy doesn't wait for a repeat that may be hours away.
+     * @covers ::queue_update_request_task
+     */
+    public function test_new_update_request_brings_a_waiting_repeat_forward(): void {
+        $class = \tool_moodiyregistration\task\process_update_request::class;
+        registration::queue_update_request_task('test-uuid-123456789', 17 * HOURSECS);
+        registration::queue_update_request_task('other-uuid', 17 * HOURSECS);
+
+        $this->assertFalse(registration::queue_update_request_task('test-uuid-123456789', registration::HOLD_RETRY_SECONDS));
+        $this->assertNull(\core\task\manager::get_next_adhoc_task(time(), true, $class));
+
+        $this->assertFalse(registration::queue_update_request_task('test-uuid-123456789'));
+        $this->assertCount(2, \core\task\manager::get_adhoc_tasks($class));
+        $task = \core\task\manager::get_next_adhoc_task(time(), true, $class);
+        $this->assertSame('test-uuid-123456789', $task->get_custom_data()->site_uuid);
+        \core\task\manager::adhoc_task_complete($task);
+        $this->assertNull(\core\task\manager::get_next_adhoc_task(time(), true, $class));
+    }
+
+    /**
+     * A task that has used up its attempts doesn't block new requests.
+     * @covers ::queue_update_request_task
+     */
+    public function test_used_up_update_request_does_not_block_a_new_one(): void {
+        global $DB;
+
+        $class = \tool_moodiyregistration\task\process_update_request::class;
+        registration::queue_update_request_task('test-uuid-123456789');
+        $DB->set_field('task_adhoc', 'attemptsavailable', 0, ['classname' => '\\' . $class]);
+
+        $this->assertTrue(registration::queue_update_request_task('test-uuid-123456789'));
+
+        $tasks = \core\task\manager::get_adhoc_tasks($class);
+        $this->assertCount(1, $tasks);
+        $this->assertGreaterThan(0, reset($tasks)->get_attempts_available());
+    }
+
+    /**
+     * The version monitor records the new versions before it sends them, so a failed update must be sent again.
+     * @covers \tool_moodiyregistration\task\upgrade_monitor_task::execute
+     */
+    public function test_upgrade_monitor_does_not_lose_a_failed_update(): void {
+        $this->registered_site_with_failing_updates($this->core_refusal('errorregistrationupdate', 503, ''), 1);
+        $this->expectOutputRegex('/No version changes detected/');
+
+        $monitor = new \tool_moodiyregistration\task\upgrade_monitor_task();
+        $monitor->execute();
+        $this->assertDebuggingCalled('Moodiy registration update failed.');
+        $monitor->execute();
+
+        $this->assertCount(
+            1,
+            \core\task\manager::get_adhoc_tasks(\tool_moodiyregistration\task\process_update_request::class)
+        );
+    }
+
+    /**
+     * A failing update request is repeated with a growing delay, then given up without erasing
+     * anything, without a message to the administrators and without blocking the next request.
+     * @covers \tool_moodiyregistration\task\process_update_request::execute
+     */
+    public function test_update_request_task_repeats_a_failed_update_with_a_limit(): void {
+        $clock = $this->mock_clock_with_frozen();
+        $this->registered_site_with_failing_updates($this->core_refusal('errorregistrationupdate', 404, ''), 12);
+        $messages = $this->redirectMessages();
+        $this->expectOutputRegex('/Giving up until the next request or version change/');
+        registration::queue_update_request_task('test-uuid-123456789');
+        $start = $clock->time();
+
+        for ($run = 1; $run <= 11; $run++) {
+            $this->assertFalse($this->run_queued_update_request($clock), 'Run ' . $run);
+            $this->assertDebuggingCalled('Moodiy registration update failed.');
+            $this->assert_registration_kept();
+        }
+        $this->assertTrue($this->run_queued_update_request($clock));
+        $this->assertDebuggingCalled('Moodiy registration update failed.');
+
+        $this->assertEqualsWithDelta(2047 * MINSECS, $clock->time() - $start, MINSECS);
+        $this->assert_registration_kept();
+        $this->assertCount(0, $messages->get_messages());
+        $this->assertCount(
+            0,
+            \core\task\manager::get_adhoc_tasks(\tool_moodiyregistration\task\process_update_request::class)
+        );
+        $this->assertTrue(registration::queue_update_request_task('test-uuid-123456789'));
+    }
+
+    /**
+     * An update that failed is sent again and completes once Moodiy accepts it.
+     * @covers \tool_moodiyregistration\task\process_update_request::execute
+     */
+    public function test_update_request_task_completes_when_moodiy_accepts_the_repeated_update(): void {
+        global $CFG;
+
+        $clock = $this->mock_clock_with_frozen();
+        $this->registered_site_with_failing_updates($this->core_refusal('errorregistrationupdate', 503, ''), 2);
+        registration::update_registration();
+        $this->assertDebuggingCalled('Moodiy registration update failed.');
+        $this->assertFalse($this->run_queued_update_request($clock));
+        $this->assertDebuggingCalled('Moodiy registration update failed.');
+
+        $apiwrapper = $this->createMock(\tool_moodiyregistration\api_wrapper::class);
+        $apiwrapper->expects($this->once())->method('update_registration')->willReturn(['success' => true]);
+        $CFG->tool_moodiyregistration_test_api_wrapper = $apiwrapper;
+
+        $this->assertTrue($this->run_queued_update_request($clock));
+        $this->assertFalse(registration::last_update_failed());
+        $this->assertNotSame(
+            'existing-hash',
+            get_config('tool_moodiyregistration', registration::LAST_SUCCESSFUL_UPDATE_HASH)
+        );
+        $this->assertCount(
+            0,
+            \core\task\manager::get_adhoc_tasks(\tool_moodiyregistration\task\process_update_request::class)
+        );
+    }
+
+    /**
      * Unregistering keeps the local registration when Core sends only the text.
      * @covers ::unregister
      */

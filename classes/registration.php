@@ -57,11 +57,14 @@ class registration {
     /** @var string Config key storing the last successful automatic update payload hash. */
     const LAST_SUCCESSFUL_UPDATE_HASH = 'lastsuccessfulupdatehash';
 
-    /** @var int Seconds before an update Moodiy held (409) is sent again; Core's Retry-After. */
+    /** @var int Seconds before an update Moodiy held (409; Core's Retry-After) or didn't accept is sent again. */
     const HOLD_RETRY_SECONDS = 600;
 
     /** @var bool Whether the last update_registration() call was held by Moodiy. */
     protected static $lastupdateheld = false;
+
+    /** @var bool Whether the last update_registration() call failed, other than by a hold or a deleted registration. */
+    protected static $lastupdatefailed = false;
 
     /** @var int Maximum allowed age/skew in seconds for signed callback timestamps. */
     const CALLBACK_FRESHNESS_WINDOW = 900;
@@ -863,6 +866,7 @@ class registration {
         global $DB;
 
         self::$lastupdateheld = false;
+        self::$lastupdatefailed = false;
         if (!$registration = self::get_registration()) {
             return;
         }
@@ -914,6 +918,15 @@ class registration {
                 debugging('Moodiy held the registration update; it will be sent again.');
                 return;
             }
+            // Moodiy was unreachable or didn't accept the update. The caller has already recorded the
+            // version change or used up the request, so without a new task nothing would send it again.
+            // The registration and its signing key stay: only an explicit deletion erases them.
+            // The random part spreads the sites that failed in the same outage.
+            self::$lastupdatefailed = true;
+            self::queue_update_request_task(
+                (string)$registration->site_uuid,
+                self::HOLD_RETRY_SECONDS + random_int(0, self::HOLD_RETRY_SECONDS)
+            );
             debugging('Moodiy registration update failed.');
             return;
         }
@@ -926,6 +939,17 @@ class registration {
      */
     public static function last_update_was_held(): bool {
         return self::$lastupdateheld;
+    }
+
+    /**
+     * Whether the last update_registration() call failed and should be sent again.
+     *
+     * False for a hold (see last_update_was_held()) and for a registration Moodiy deleted.
+     *
+     * @return bool
+     */
+    public static function last_update_failed(): bool {
+        return self::$lastupdatefailed;
     }
 
     /**
@@ -1439,18 +1463,28 @@ class registration {
     /**
      * Queue a deduplicated ad-hoc update request for the provided site UUID.
      *
+     * A request without a delay brings a waiting task forward: a repeat may be hours away.
+     *
      * @param string $siteuuid Site UUID requesting a refresh
      * @param int $delayseconds Seconds before the task may run; 0 runs it at the next cron
      * @return bool True when a new task was queued, false when an equivalent task already exists
      */
     public static function queue_update_request_task(string $siteuuid, int $delayseconds = 0): bool {
         $siteuuid = trim($siteuuid);
-        if ($siteuuid === '' || self::has_pending_update_request_task($siteuuid)) {
+        if ($siteuuid === '') {
             return false;
         }
 
         $task = new \tool_moodiyregistration\task\process_update_request();
         $task->set_custom_data(['site_uuid' => $siteuuid]);
+        if ($pending = self::get_pending_update_request_task($siteuuid)) {
+            if ($delayseconds === 0 && !$pending->get_timestarted() && $pending->get_next_run_time() > time()) {
+                $task->set_next_run_time(time() - 1); // Due now, as Moodle's own queue_adhoc_task() sets it.
+                \core\task\manager::reschedule_or_queue_adhoc_task($task);
+            }
+            return false;
+        }
+
         if ($delayseconds > 0) {
             $task->set_next_run_time(time() + $delayseconds);
         }
@@ -1513,21 +1547,30 @@ class registration {
     }
 
     /**
-     * Determine whether the same update request task is already queued.
+     * The same update request task, if it is already queued.
+     *
+     * A task that has used up its attempts never runs again. It is removed, so that it doesn't block new requests.
      *
      * @param string $siteuuid
-     * @return bool
+     * @return \core\task\adhoc_task|null
      */
-    private static function has_pending_update_request_task(string $siteuuid): bool {
+    private static function get_pending_update_request_task(string $siteuuid): ?\core\task\adhoc_task {
+        global $DB;
+
         $tasks = \core\task\manager::get_adhoc_tasks(\tool_moodiyregistration\task\process_update_request::class);
 
         foreach ($tasks as $task) {
             $customdata = $task->get_custom_data();
-            if (($customdata->site_uuid ?? null) === $siteuuid) {
-                return true;
+            if (($customdata->site_uuid ?? null) !== $siteuuid) {
+                continue;
             }
+            if ($task->get_attempts_available() === 0 && !$task->get_timestarted()) {
+                $DB->delete_records('task_adhoc', ['id' => $task->get_id()]);
+                continue;
+            }
+            return $task;
         }
 
-        return false;
+        return null;
     }
 }

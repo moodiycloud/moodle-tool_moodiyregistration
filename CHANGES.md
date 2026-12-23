@@ -7,6 +7,7 @@
 
 ## Unreleased
 
+- send an automatic update again when Moodiy is unreachable or answers with an error other than a hold (409); before, it was lost until the next version change or request
 - retry Core registration when the internal-site local UUID and URL already match
 - require an authoritative 2xx acknowledgement before provisioning reports registration success
 - replace UUID-based signing with pre-seeded versioned keys and a legacy bootstrap only for existing migrations

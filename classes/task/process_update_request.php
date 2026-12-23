@@ -43,6 +43,15 @@ class process_update_request extends \core\task\adhoc_task {
             $retry->set_custom_data($this->get_custom_data());
             $retry->set_next_run_time(time() + \tool_moodiyregistration\registration::HOLD_RETRY_SECONDS);
             \core\task\manager::queue_adhoc_task($retry);
+        } else if (\tool_moodiyregistration\registration::last_update_failed()) {
+            // Moodle runs a failed task again after 1, 2, 4... minutes, 12 times in all, about 34 hours.
+            // The last run completes instead: a used-up task would stay queued and block new requests,
+            // and Moodle would send the administrators a message about it.
+            if ($this->get_attempts_available() <= 1) {
+                mtrace('Moodiy did not accept the registration update. Giving up until the next request or version change.');
+                return;
+            }
+            throw new \RuntimeException('Moodiy did not accept the registration update. It will be sent again.');
         }
     }
 }
