@@ -26,9 +26,12 @@
 defined('MOODLE_INTERNAL') || die();
 
 if ($hassiteconfig) {
+    // A site with the brand of a reseller isn't registered with us by its administrators, so they don't see this page.
     $ADMIN->add('root', new admin_externalpage(
         'moodiyregistration',
         get_string('pluginname', 'tool_moodiyregistration'),
-        new moodle_url('/admin/tool/moodiyregistration/index.php')
+        new moodle_url('/admin/tool/moodiyregistration/index.php'),
+        'moodle/site:config',
+        !empty($CFG->moodiy_brand)
     ));
 }
